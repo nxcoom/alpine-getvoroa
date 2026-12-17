@@ -1,0 +1,23 @@
+#!/sbin/openrc-run
+# sshd — 由 entrypoint 写入 /etc/ssh/sshd_config（端口/公钥/密码），这里只负责监督进程。
+description="OpenSSH server"
+supervisor=supervise-daemon
+command="/usr/sbin/sshd"
+command_args="-D -e"
+# 受限容器（丢弃 CAP_SYS_CHROOT/SETUID/SETGID）下 OpenSSH 9.8+ 的 preauth 特权分离会失败，
+# 用兼容层把这些失败降级；capability 完整时不干预（见 chroot-noop.c）
+export LD_PRELOAD="/usr/local/lib/chroot-noop.so"
+output_log="/var/log/sshd.log"
+error_log="/var/log/sshd.log"
+respawn_delay=3
+respawn_max=0
+depend() {
+	need net
+	use dns
+}
+start_pre() {
+	[ -d /run/sshd ] || mkdir -p /run/sshd
+	chmod 755 /run/sshd 2>/dev/null
+	[ -f /etc/ssh/ssh_host_ed25519_key ] || ssh-keygen -A >/dev/null 2>&1
+	/usr/sbin/sshd -t || return 1
+}

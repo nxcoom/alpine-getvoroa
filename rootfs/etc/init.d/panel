@@ -1,0 +1,13 @@
+#!/sbin/openrc-run
+# panel — Web 管理面板（网页终端 / 文件管理 / 应用保活 / SSH 与隧道配置）
+description="Container web panel"
+supervisor=supervise-daemon
+command="/usr/bin/python3"
+command_args="-u /opt/alpine-getvoroa/panel.py"
+output_log="/var/log/panel.log"
+error_log="/var/log/panel.log"
+respawn_delay=3
+respawn_max=0
+depend() {
+	need net
+}

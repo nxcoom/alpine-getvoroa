@@ -1,0 +1,17 @@
+#!/sbin/openrc-run
+# tunc — Cloudflare Tunnel（官方 cloudflared 二进制），配置在 /etc/tunc/config.yml
+description="Cloudflare Tunnel (tunc / cloudflared)"
+supervisor=supervise-daemon
+command="/usr/local/lib/tunc/tunc"
+command_args="tunnel --config /etc/tunc/config.yml run"
+output_log="/var/log/tunc.log"
+error_log="/var/log/tunc.log"
+respawn_delay=5
+respawn_max=0
+depend() {
+	need net
+	use dns
+}
+start_pre() {
+	[ -x /usr/local/lib/tunc/tunc ] || { eerror "missing /usr/local/lib/tunc/tunc"; return 1; }
+}

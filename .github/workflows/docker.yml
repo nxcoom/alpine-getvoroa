@@ -1,0 +1,107 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+
+jobs:
+  test:
+    name: 构建并冒烟测试
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 构建镜像
+        run: docker build -t alpine-getvoroa:test .
+
+      - name: 启动容器（正常权限）
+        run: |
+          mkdir -p /tmp/tkey
+          ssh-keygen -q -t ed25519 -N '' -f /tmp/tkey/id_ed25519
+          docker run -d --init --name gv-test \
+            -p 127.0.0.1:13000:3000 -p 127.0.0.1:12222:2222 \
+            -e PORT=3000 -e PANEL_HOME=/root -e FM_ROOT=/ \
+            -e SSH_LISTEN_ADDR=0.0.0.0 -e SSH_PORT=2222 \
+            -e PANEL_PASSWORD=ci-test-password \
+            -e SSH_PUBLIC_KEY="$(cat /tmp/tkey/id_ed25519.pub)" \
+            -e SHOW_LOG=true \
+            alpine-getvoroa:test
+          for i in $(seq 1 30); do
+            if docker exec gv-test sh -c 'wget -q -O /dev/null http://127.0.0.1:3000/health' 2>/dev/null; then break; fi
+            sleep 2
+          done
+
+      - name: 冒烟测试（OpenRC / 面板 / 终端门票 / 脚本）
+        run: |
+          docker cp tests/smoke.sh gv-test:/tmp/smoke.sh
+          docker exec -e TEST_PANEL_PW=ci-test-password gv-test sh /tmp/smoke.sh
+
+      - name: 真实 SSH 登录测试
+        run: |
+          ssh -i /tmp/tkey/id_ed25519 -p 12222 \
+            -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=10 \
+            root@127.0.0.1 'echo SSH_LOGIN_OK; cat /etc/alpine-release; guan version; tunc status | head -4; acc version'
+
+      - name: WebSocket 终端会话测试（PTY 里执行命令并拿到输出）
+        run: python3 tests/ws_terminal_test.py 127.0.0.1 13000 ci-test-password
+
+      - name: 文件管理 API 测试
+        run: |
+          AUTH="ci-test-password"
+          curl -fsS -u ":$AUTH" -X PUT --data-binary 'hello-panel' 'http://127.0.0.1:13000/api/files/raw?path=/tmp/ci-test.txt' >/dev/null
+          test "$(curl -fsS -u ":$AUTH" 'http://127.0.0.1:13000/api/files/raw?path=/tmp/ci-test.txt')" = "hello-panel"
+          curl -fsS -u ":$AUTH" -X POST -H 'Content-Type: application/json' -d '{"paths":["/tmp/ci-test.txt"]}' http://127.0.0.1:13000/api/files/delete >/dev/null
+          echo FILES_API_OK
+
+      - name: 容器日志
+        if: always()
+        run: docker logs gv-test 2>&1 | tail -50
+
+      - name: 清理测试容器
+        if: always()
+        run: docker rm -f gv-test >/dev/null 2>&1 || true
+
+  build-push:
+    name: 构建多架构镜像并发布 GHCR
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=semver,pattern={{version}}
+            type=sha,prefix=sha-
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

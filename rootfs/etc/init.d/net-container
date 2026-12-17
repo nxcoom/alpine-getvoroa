@@ -1,0 +1,7 @@
+#!/sbin/openrc-run
+description="Container network placeholder (platform provides networking)"
+depend() {
+	provide net
+}
+start() { return 0; }
+stop() { return 0; }

@@ -1,0 +1,248 @@
+#!/bin/sh
+# ============================================================================
+#  acc — alpine-getvoroa 管理台（命令行 + 交互菜单）
+#
+#  用法:
+#    acc                    交互菜单
+#    acc status             服务总览 + 面板/SSH/隧道状态
+#    acc health             健康检查（exit 0 = 正常）
+#    acc start|stop|restart <sshd|panel|tunc|all>
+#    acc log <服务> [行数]   看日志（默认 50 行）
+#    acc follow <服务>       跟踪日志
+#    acc key-add [公钥] · acc key-list · acc key-del <序号> · acc key-reset
+#    acc token [TOKEN]      设置 Tunnel Token（无参显示是否已设置）
+#    acc port <端口>        改 sshd 端口并重启 sshd
+#    acc ssh · acc tunnel · acc guan   进入对应交互菜单
+#    acc update [force]     从上游刷新 sshx / tunc / guan
+#    acc info               容器信息
+# ============================================================================
+set -u
+
+VER="1.0.0"
+AUTH_KEYS="/root/.ssh/authorized_keys"
+TUNC_TOKEN="/etc/tunc/token"
+SSHD_CFG="/etc/ssh/sshd_config"
+UP_SSHX="https://sb.vir.kdns.fr/sh/ssh.sh"
+UP_TUNC="https://tun.uvn.kdns.fr/tunc.sh"
+UP_GUAN="https://tun.uvn.kdns.fr/guan.sh"
+
+if [ -t 1 ]; then
+  G='\033[32m'; Y='\033[33m'; R='\033[31m'; C='\033[36m'; B='\033[1m'; N='\033[0m'
+else
+  G=''; Y=''; R=''; C=''; B=''; N=''
+fi
+ok()   { printf '%b[OK]%b %s\n' "$G" "$N" "$*"; }
+warn() { printf '%b[!]%b %s\n' "$Y" "$N" "$*"; }
+err()  { printf '%b[X]%b %s\n' "$R" "$N" "$*"; }
+say()  { printf '%b\n' "$*"; }
+
+svc_state() {
+  rc-service "$1" status >/dev/null 2>&1 && printf 'RUNNING' || printf 'STOPPED'
+}
+
+svc_pid() {
+  ps -eo pid,args 2>/dev/null | awk -v s="$1" -v pat="$2" '$0 ~ pat && $0 !~ /supervise-daemon/ && $0 !~ /awk/ {print $1; exit}'
+}
+
+panel_port() {
+  grep -E '^WEB_PORT=' /root/.panel/creds.json 2>/dev/null | head -1 || true
+  printf '%s' "${PORT:-3000}"
+}
+
+cmd_status() {
+  say "${B}alpine-getvoroa 状态${N}"
+  for s in net-container panel sshd tunc; do
+    st=$(svc_state "$s")
+    if [ "$st" = "RUNNING" ]; then printf '  %-14s %b%s%b\n' "$s" "$G" "$st" "$N"
+    else printf '  %-14s %b%s%b\n' "$s" "$R" "$st" "$N"; fi
+  done
+  say ""
+  say "面板   : http://0.0.0.0:${PORT:-3000}"
+  if [ -f /root/.panel/panel-password ]; then say "面板密码: $(cat /root/.panel/panel-password)  (随机生成)"; fi
+  say "SSH    : 端口 $(awk '/^Port /{print $2; exit}' "$SSHD_CFG" 2>/dev/null || echo '?')  公钥 $(grep -c . "$AUTH_KEYS" 2>/dev/null || echo 0) 条"
+  if [ -s "$TUNC_TOKEN" ]; then say "隧道   : Token 已设置"; else say "隧道   : 未设置 Token"; fi
+  say "SSH 登录: $(awk '/^ListenAddress /{print $2; exit}' "$SSHD_CFG" 2>/dev/null || echo 0.0.0.0):$(awk '/^Port /{print $2; exit}' "$SSHD_CFG" 2>/dev/null || echo 2222)"
+}
+
+cmd_health() {
+  wget -q -O /dev/null "http://127.0.0.1:${PORT:-3000}/health" 2>/dev/null || return 1
+  rc-service panel status >/dev/null 2>&1 || return 1
+  return 0
+}
+
+cmd_ctl() {
+  act="$1"; svc="${2:-}"
+  [ -n "$svc" ] || { err "用法: acc $act <sshd|panel|tunc|all>"; return 1; }
+  if [ "$svc" = "all" ]; then
+    for s in net-container panel sshd tunc; do rc-service "$s" "$act" >/dev/null 2>&1 || true; done
+    ok "全部服务 $act 完成"; return 0
+  fi
+  case "$svc" in sshd|panel|tunc|net-container) ;; *) err "未知服务: $svc"; return 1 ;; esac
+  rc-service "$svc" "$act" && ok "$svc $act 完成" || { err "$svc $act 失败"; return 1; }
+}
+
+cmd_log() {
+  svc="${1:-panel}"; n="${2:-50}"
+  case "$svc" in sshd|panel|tunc) ;; *) err "未知服务: $svc"; return 1 ;; esac
+  f="/var/log/${svc}.log"
+  [ -f "$f" ] || { warn "日志文件不存在: $f"; return 0; }
+  tail -n "$n" "$f"
+}
+
+cmd_follow() {
+  svc="${1:-panel}"
+  case "$svc" in sshd|panel|tunc) ;; *) err "未知服务: $svc"; return 1 ;; esac
+  f="/var/log/${svc}.log"
+  [ -f "$f" ] || { warn "日志文件不存在: $f"; return 0; }
+  say "跟踪 $f (Ctrl+C 退出)"; tail -n 30 -f "$f"
+}
+
+cmd_key_add() {
+  key="${1:-}"
+  if [ -z "$key" ]; then printf '粘贴公钥: '; read -r key; fi
+  [ -n "$key" ] || { err "公钥为空"; return 1; }
+  mkdir -p /root/.ssh; chmod 700 /root/.ssh
+  if grep -qF "$key" "$AUTH_KEYS" 2>/dev/null; then warn "公钥已存在"; return 0; fi
+  printf '%s\n' "$key" >> "$AUTH_KEYS"; chmod 600 "$AUTH_KEYS"
+  ok "公钥已添加（$(grep -c . "$AUTH_KEYS") 条）"
+  rc-service sshd restart >/dev/null 2>&1 || true
+}
+
+cmd_key_list() {
+  [ -f "$AUTH_KEYS" ] || { warn "没有 authorized_keys"; return 0; }
+  nl -w2 -s'. ' "$AUTH_KEYS"
+}
+
+cmd_key_del() {
+  n="${1:-}"
+  [ -n "$n" ] || { err "用法: acc key-del <序号>"; return 1; }
+  [ -f "$AUTH_KEYS" ] || { err "没有 authorized_keys"; return 1; }
+  sed -i "${n}d" "$AUTH_KEYS" && ok "已删除第 $n 条"
+  rc-service sshd restart >/dev/null 2>&1 || true
+}
+
+cmd_key_reset() {
+  : > "$AUTH_KEYS"; chmod 600 "$AUTH_KEYS"
+  if [ -n "${SSH_PUBLIC_KEY:-}" ]; then
+    printf '%s\n' "$SSH_PUBLIC_KEY" | tr ',' '\n' | while IFS= read -r k; do
+      k=$(printf '%s' "$k" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'); [ -n "$k" ] && printf '%s\n' "$k" >> "$AUTH_KEYS"
+    done
+  fi
+  ok "authorized_keys 已重置为环境变量 SSH_PUBLIC_KEY（$(grep -c . "$AUTH_KEYS") 条）"
+  rc-service sshd restart >/dev/null 2>&1 || true
+}
+
+cmd_token() {
+  tok="${1:-}"
+  if [ -z "$tok" ]; then
+    if [ -s "$TUNC_TOKEN" ]; then say "Token 已设置: $(cut -c1-12 "$TUNC_TOKEN")…（长度 $(wc -c < "$TUNC_TOKEN")）"
+    else say "Token 未设置"; fi
+    return 0
+  fi
+  mkdir -p /etc/tunc
+  printf '%s' "$tok" > "$TUNC_TOKEN"; chmod 600 "$TUNC_TOKEN"
+  ok "Token 已写入 $TUNC_TOKEN"
+  rc-update add tunc default >/dev/null 2>&1 || true
+  rc-service tunc restart >/dev/null 2>&1 && ok "tunc 已重启" || warn "tunc 启动失败，见 acc log tunc"
+}
+
+cmd_port() {
+  p="${1:-}"
+  [ -n "$p" ] || { err "用法: acc port <端口>"; return 1; }
+  case "$p" in ''|*[!0-9]*) err "端口必须是数字"; return 1 ;; esac
+  [ "$p" -ge 1 ] && [ "$p" -le 65535 ] || { err "端口范围 1-65535"; return 1; }
+  if grep -qE '^Port[[:space:]]' "$SSHD_CFG"; then
+    sed -i "s/^Port[[:space:]].*/Port $p/" "$SSHD_CFG"
+  else
+    echo "Port $p" >> "$SSHD_CFG"
+  fi
+  rc-service sshd restart >/dev/null 2>&1 && ok "sshd 端口已改为 $p 并重启" || warn "sshd 重启失败，见 acc log sshd"
+}
+
+cmd_info() {
+  say "alpine-getvoroa v$VER"
+  say "系统   : $(cat /etc/alpine-release 2>/dev/null || echo unknown) $(uname -m)"
+  say "内核   : $(uname -r)"
+  say "主机名 : $(hostname)"
+  say "内存   : $(awk '/MemAvailable/{a=$2} /MemTotal/{t=$2} END{printf "%d/%d MB", a/1024, t/1024}' /proc/meminfo)"
+  say "运行   : $(awk '{printf "%d 秒", $1}' /proc/uptime)"
+  say "服务   : $(for s in panel sshd tunc; do printf '%s=%s ' "$s" "$(svc_state "$s")"; done)"
+}
+
+cmd_update() {
+  force="${1:-}"
+  for pair in "sshx|$UP_SSHX|/usr/local/bin/sshx" "tunc|$UP_TUNC|/etc/alpine-getvoroa/tunc-install.sh" "guan|$UP_GUAN|/usr/local/bin/guan"; do
+    name="${pair%%|*}"; rest="${pair#*|}"; url="${rest%%|*}"; dest="${rest#*|}"
+    tmp="/tmp/.acc-$name.$$"
+    if ! wget -q -O "$tmp" "$url" 2>/dev/null && ! curl -fsSL -o "$tmp" "$url" 2>/dev/null; then
+      warn "$name 下载失败，跳过"; rm -f "$tmp"; continue
+    fi
+    if [ "$force" != "force" ] && [ -f "$dest" ] && cmp -s "$tmp" "$dest"; then
+      ok "$name 已是最新"; rm -f "$tmp"; continue
+    fi
+    chmod 755 "$tmp"; mv -f "$tmp" "$dest"; ok "$name 已更新 -> $dest"
+    [ "$name" = "tunc" ] && cp -f "$dest" /etc/alpine-getvoroa/tunc-install.sh 2>/dev/null || true
+  done
+}
+
+menu() {
+  while :; do
+    clear 2>/dev/null || true
+    say "${B}═══════════ alpine-getvoroa 管理台 (acc) ═══════════${N}"
+    cmd_status
+    say ""
+    say "  1) 服务状态        2) 启动服务       3) 停止服务       4) 重启服务"
+    say "  5) 看日志          6) 跟踪日志       7) 健康检查"
+    say "  8) 公钥列表        9) 添加公钥      10) 删除公钥      11) 重置公钥"
+    say " 12) 设置隧道 Token 13) 改 SSH 端口   14) sshx 菜单      15) tunc 菜单"
+    say " 16) guan 菜单      17) 更新脚本      18) 容器信息      0) 退出"
+    printf '请选择: '
+    read -r c || return 0
+    case "$c" in
+      1) cmd_status ;;
+      2) printf '服务名(sshd/panel/tunc/all): '; read -r s; cmd_ctl start "$s" ;;
+      3) printf '服务名(sshd/panel/tunc/all): '; read -r s; cmd_ctl stop "$s" ;;
+      4) printf '服务名(sshd/panel/tunc/all): '; read -r s; cmd_ctl restart "$s" ;;
+      5) printf '服务名(sshd/panel/tunc): '; read -r s; cmd_log "${s:-panel}" ;;
+      6) printf '服务名(sshd/panel/tunc): '; read -r s; cmd_follow "${s:-panel}" ;;
+      7) cmd_health && ok "健康检查通过" || warn "健康检查失败" ;;
+      8) cmd_key_list ;;
+      9) cmd_key_add "" ;;
+      10) cmd_key_list; printf '删除第几条: '; read -r n; cmd_key_del "$n" ;;
+      11) cmd_key_reset ;;
+      12) printf 'Tunnel Token: '; read -r t; cmd_token "$t" ;;
+      13) printf '新端口: '; read -r p; cmd_port "$p" ;;
+      14) sshx ;;
+      15) tunc ;;
+      16) guan ;;
+      17) cmd_update ;;
+      18) cmd_info ;;
+      0|q|Q) return 0 ;;
+      *) warn "无效选择"; sleep 1 ;;
+    esac
+    printf '\n按回车继续...'; read -r _ || return 0
+  done
+}
+
+case "${1:-menu}" in
+  menu) menu ;;
+  status) cmd_status ;;
+  health) cmd_health ;;
+  start|stop|restart) shift; cmd_ctl "$1" "${2:-}" ;;
+  log) shift; cmd_log "${1:-panel}" "${2:-50}" ;;
+  follow) shift; cmd_follow "${1:-panel}" ;;
+  key-add) shift; cmd_key_add "${1:-}" ;;
+  key-list) cmd_key_list ;;
+  key-del) shift; cmd_key_del "${1:-}" ;;
+  key-reset) cmd_key_reset ;;
+  token) shift; cmd_token "${1:-}" ;;
+  port) shift; cmd_port "${1:-}" ;;
+  info) cmd_info ;;
+  update) shift; cmd_update "${1:-}" ;;
+  ssh) sshx ;;
+  tunnel) tunc ;;
+  guan) guan ;;
+  version|-V|--version) echo "acc v$VER" ;;
+  help|-h|--help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *) err "未知命令: $1（acc help 看用法）"; exit 1 ;;
+esac
